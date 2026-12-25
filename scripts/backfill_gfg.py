@@ -216,4 +216,131 @@ def is_accepted(sub: dict) -> bool:
             return sub[key]
     status = str(
         sub.get("status")
-        or sub.get("ver
+        or sub.get("verdict")
+        or sub.get("result")
+        or sub.get("submission_status")
+        or ""
+    ).strip().lower()
+    if status in {"correct", "accepted", "ac", "1", "true", "passed", "success"}:
+        return True
+    for score_key in ("user_score", "score", "marks"):
+        val = sub.get(score_key)
+        if val is not None:
+            try:
+                if float(val) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def pick_best_submission(subs: list[dict]) -> dict | None:
+    if not subs:
+        return None
+    accepted = [s for s in subs if is_accepted(s)]
+    return accepted[0] if accepted else subs[0]
+
+
+def fetch_submission_detail(sub_id: str, slug: str) -> dict:
+    url = f"https://practiceapi.geeksforgeeks.org/api/latest/problems/submissions/{sub_id}/"
+    req_headers = {}
+    if slug:
+        req_headers["Referer"] = f"https://www.geeksforgeeks.org/problems/{slug}/1"
+    resp = get_with_retry(url, headers=req_headers)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def safe_slug(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip()).strip("-")
+    return cleaned or "problem"
+
+
+def already_synced(folder: Path) -> bool:
+    if not folder.exists():
+        return False
+    return any(p.is_file() and p.name != "README.md" for p in folder.iterdir())
+
+
+def main() -> None:
+    problems = fetch_solved_problems()
+    print(f"Found {len(problems)} solved problems for handle '{HANDLE}'.")
+    saved = 0
+    skipped = 0
+
+    for idx, prob in enumerate(problems, 1):
+        slug = prob["slug"]
+        pid = prob["id"]
+        name = prob["name"]
+        difficulty = prob["difficulty"] or "Unsorted"
+        folder = Path(difficulty) / safe_slug(slug or name)
+
+        if already_synced(folder):
+            skipped += 1
+            print(f"[{idx}/{len(problems)}] {difficulty} / {name} -> already synced")
+            continue
+
+        print(f"[{idx}/{len(problems)}] {difficulty} / {name} ({slug or pid})")
+        try:
+            subs = fetch_problem_submissions(slug, pid)
+            best = pick_best_submission(subs)
+            if not best:
+                print("  -> no submissions returned; skipping")
+                continue
+
+            sub_id = str(
+                best.get("sub_id")
+                or best.get("submission_id")
+                or best.get("id")
+                or best.get("uuid")
+                or best.get("sub_uuid")
+                or ""
+            ).strip()
+            if not sub_id:
+                print(f"  -> missing submission id; keys={list(best.keys())}")
+                continue
+
+            time.sleep(1.0)
+            detail = fetch_submission_detail(sub_id, slug)
+            code = find_first_str(
+                detail,
+                ("user_code", "code", "source_code", "submission_code", "submitted_code", "solution", "full_code"),
+            )
+            lang = find_first_str(detail, ("lang", "language", "language_name", "lang_name")) or find_first_str(
+                best, ("lang", "language", "language_name", "lang_name")
+            )
+
+            if not code.strip():
+                if not debug_printed["detail"]:
+                    debug_printed["detail"] = True
+                    print(f"  [debug] sample detail payload for {sub_id}: {json.dumps(detail)[:400]}")
+                print(f"  -> empty code in submission {sub_id}; skipping")
+                continue
+
+            ext = get_ext(lang)
+            folder.mkdir(parents=True, exist_ok=True)
+
+            code_file = folder / f"{safe_slug(slug or name)}.{ext}"
+            code_file.write_text(code.rstrip() + "\n", encoding="utf-8")
+
+            problem_url = f"https://www.geeksforgeeks.org/problems/{slug}/1" if slug else "https://www.geeksforgeeks.org/"
+            readme_file = folder / "README.md"
+            readme_file.write_text(
+                f"# {name}\n\n"
+                f"- **Difficulty:** {difficulty}\n"
+                f"- **Language:** {lang or ext}\n"
+                f"- **Problem Link:** [{name}]({problem_url})\n",
+                encoding="utf-8",
+            )
+            saved += 1
+            print(f"  -> saved {code_file}")
+        except Exception as exc:
+            print(f"  [error] failed on {slug or pid}: {exc}")
+
+        time.sleep(2.5)
+
+    print(f"\nDone. Newly synced: {saved}, already present: {skipped}, total: {len(problems)}.")
+
+
+if __name__ == "__main__":
+    main()
