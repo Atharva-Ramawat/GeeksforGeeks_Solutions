@@ -1,8 +1,13 @@
-
 name: Backfill GeeksforGeeks Solutions
 
 on:
   workflow_dispatch:
+    inputs:
+      force_resync:
+        description: "Clear existing synced folders and re-commit all solutions with original GfG submission dates"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -13,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -22,20 +29,26 @@ jobs:
       - name: Install dependencies
         run: pip install requests
 
-      - name: Fetch and write GeeksforGeeks solutions
+      - name: Configure Git identity
+        run: |
+          git config user.name "Atharva-Ramawat"
+          REPO_EMAIL=$(git log --reverse --format="%ae" | head -n 1)
+          git config user.email "${REPO_EMAIL:-Atharva-Ramawat@users.noreply.github.com}"
+          echo "Using commit email: $(git config user.email)"
+
+      - name: Clear previous bulk-dated folders (when force_resync is checked)
+        if: ${{ inputs.force_resync }}
+        run: |
+          git rm -rf --ignore-unmatch Basic Easy Medium Hard School Unsorted "Multiply Two Strings.md"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: reset bulk-dated solutions before backdated resync"
+          fi
+
+      - name: Fetch and commit GeeksforGeeks solutions with original dates
         env:
           GFG_HANDLE: athv
           GFG_COOKIE: ${{ secrets.GFG_COOKIE }}
-        run: python scripts/backfill_gfg.py
+        run: python -u scripts/backfill_gfg.py
 
-      - name: Commit and push solutions
-        run: |
-          git config user.name "Atharva-Ramawat"
-          git config user.email "Atharva-Ramawat@users.noreply.github.com"
-          git add .
-          if git diff --cached --quiet; then
-            echo "No new solutions to commit."
-          else
-            git commit -m "chore: backfill GeeksforGeeks accepted solutions"
-            git push
-          fi
+      - name: Push commits
+        run: git push
