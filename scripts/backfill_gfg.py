@@ -1,4 +1,4 @@
-
+import json
 import os
 import re
 import time
@@ -23,11 +23,16 @@ HEADERS = {
     "Cookie": COOKIE,
 }
 
+csrf_match = re.search(r"(?:^|;\s*)csrftoken=([^;]+)", COOKIE)
+if csrf_match:
+    HEADERS["X-CSRFToken"] = csrf_match.group(1)
+
 EXT_MAP = {
     "java": "java",
     "java8": "java",
     "java11": "java",
     "java17": "java",
+    "java21": "java",
     "cpp": "cpp",
     "cpp14": "cpp",
     "cpp17": "cpp",
@@ -52,6 +57,8 @@ EXT_MAP = {
 session = requests.Session()
 session.headers.update(HEADERS)
 
+debug_printed = {"list": False, "detail": False}
+
 
 def get_ext(lang: str) -> str:
     key = re.sub(r"[^a-z0-9+#]", "", (lang or "").lower())
@@ -73,7 +80,6 @@ def fetch_solved_problems() -> list[dict]:
     for difficulty, items in buckets.items():
         diff_name = str(difficulty).strip().title()
         if isinstance(items, dict):
-            # Format: {"12345": {"pname": "...", "slug": "..."}} or {"questions": [...]}
             if "questions" in items and isinstance(items["questions"], list):
                 for item in items["questions"]:
                     problems.append({
@@ -105,6 +111,63 @@ def fetch_solved_problems() -> list[dict]:
     return problems
 
 
+def extract_submissions(node) -> list[dict]:
+    if isinstance(node, list):
+        return [x for x in node if isinstance(x, dict)]
+
+    if isinstance(node, dict):
+        priority_keys = (
+            "submissions",
+            "all_submissions",
+            "correct_submissions",
+            "user_submissions",
+            "results",
+            "result",
+            "data",
+        )
+        for key in priority_keys:
+            if key in node:
+                found = extract_submissions(node[key])
+                if found:
+                    return found
+
+        for val in node.values():
+            if isinstance(val, list) and val and all(isinstance(x, dict) for x in val):
+                return val
+
+        # Handle map keyed by submission id: {"<uuid>": {"lang": ..., "status": ...}}
+        if node and all(isinstance(v, dict) for v in node.values()):
+            sub_markers = {"lang", "language", "status", "user_score", "sub_id", "submission_id", "marks", "verdict"}
+            if any(sub_markers.intersection(v.keys()) for v in node.values()):
+                out = []
+                for k, v in node.items():
+                    item = dict(v)
+                    item.setdefault("sub_id", k)
+                    out.append(item)
+                return out
+
+    return []
+
+
+def find_first_str(obj, keys: tuple[str, ...]) -> str:
+    if isinstance(obj, dict):
+        for k in keys:
+            val = obj.get(k)
+            if isinstance(val, str) and val.strip():
+                return val
+        for val in obj.values():
+            if isinstance(val, (dict, list)):
+                found = find_first_str(val, keys)
+                if found:
+                    return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = find_first_str(item, keys)
+            if found:
+                return found
+    return ""
+
+
 def fetch_problem_submissions(slug: str, pid: str) -> list[dict]:
     candidates = []
     if slug:
@@ -112,34 +175,49 @@ def fetch_problem_submissions(slug: str, pid: str) -> list[dict]:
     if pid:
         candidates.append(f"https://practiceapi.geeksforgeeks.org/api/latest/problems/{pid}/submissions/user/")
 
+    req_headers = {}
+    if slug:
+        req_headers["Referer"] = f"https://www.geeksforgeeks.org/problems/{slug}/1"
+
     last_status = None
     for url in candidates:
-        resp = session.get(url, timeout=30)
+        resp = session.get(url, headers=req_headers, timeout=30)
         last_status = resp.status_code
         if resp.status_code == 200:
             data = resp.json()
-            if isinstance(data, list):
-                return data
-            if isinstance(data, dict):
-                for key in ("results", "submissions", "data", "result"):
-                    val = data.get(key)
-                    if isinstance(val, list):
-                        return val
-                print(f"  [debug] unexpected submission list keys for {slug or pid}: {list(data.keys())}")
-                return []
+            subs = extract_submissions(data)
+            if subs:
+                return subs
+            if not debug_printed["list"]:
+                debug_printed["list"] = True
+                snippet = json.dumps(data)[:400]
+                print(f"  [debug] sample submission list payload for {slug or pid}: {snippet}")
+            return []
     print(f"  [warn] could not fetch submissions for {slug or pid} (last HTTP {last_status})")
     return []
 
 
 def is_accepted(sub: dict) -> bool:
-    for key in ("is_correct", "accepted"):
+    for key in ("is_correct", "accepted", "correct"):
         if key in sub and isinstance(sub[key], bool):
             return sub[key]
-    status = str(sub.get("status") or sub.get("verdict") or sub.get("result") or "").strip().lower()
-    if status in {"correct", "accepted", "ac", "1", "true", "passed"}:
+    status = str(
+        sub.get("status")
+        or sub.get("verdict")
+        or sub.get("result")
+        or sub.get("submission_status")
+        or ""
+    ).strip().lower()
+    if status in {"correct", "accepted", "ac", "1", "true", "passed", "success"}:
         return True
-    if sub.get("user_score") and float(sub["user_score"]) > 0:
-        return True
+    for score_key in ("user_score", "score", "marks"):
+        val = sub.get(score_key)
+        if val is not None:
+            try:
+                if float(val) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
     return False
 
 
@@ -150,9 +228,12 @@ def pick_best_submission(subs: list[dict]) -> dict | None:
     return accepted[0] if accepted else subs[0]
 
 
-def fetch_submission_detail(sub_id: str) -> dict:
+def fetch_submission_detail(sub_id: str, slug: str) -> dict:
     url = f"https://practiceapi.geeksforgeeks.org/api/latest/problems/submissions/{sub_id}/"
-    resp = session.get(url, timeout=30)
+    req_headers = {}
+    if slug:
+        req_headers["Referer"] = f"https://www.geeksforgeeks.org/problems/{slug}/1"
+    resp = session.get(url, headers=req_headers, timeout=30)
     resp.raise_for_status()
     return resp.json()
 
@@ -180,29 +261,32 @@ def main() -> None:
             print("  -> no submissions returned; skipping")
             continue
 
-        sub_id = str(best.get("sub_id") or best.get("submission_id") or best.get("id") or "").strip()
+        sub_id = str(
+            best.get("sub_id")
+            or best.get("submission_id")
+            or best.get("id")
+            or best.get("uuid")
+            or best.get("sub_uuid")
+            or ""
+        ).strip()
         if not sub_id:
             print(f"  -> missing submission id; keys={list(best.keys())}")
             continue
 
-        detail = fetch_submission_detail(sub_id)
-        code = (
-            detail.get("user_code")
-            or detail.get("code")
-            or detail.get("source_code")
-            or detail.get("submission_code")
-            or ""
+        detail = fetch_submission_detail(sub_id, slug)
+        code = find_first_str(
+            detail,
+            ("user_code", "code", "source_code", "submission_code", "submitted_code", "solution", "full_code"),
         )
-        lang = (
-            detail.get("lang")
-            or detail.get("language")
-            or best.get("lang")
-            or best.get("language")
-            or ""
+        lang = find_first_str(detail, ("lang", "language", "language_name", "lang_name")) or find_first_str(
+            best, ("lang", "language", "language_name", "lang_name")
         )
 
         if not code.strip():
-            print(f"  -> empty code in submission {sub_id}; keys={list(detail.keys())}")
+            if not debug_printed["detail"]:
+                debug_printed["detail"] = True
+                print(f"  [debug] sample detail payload for {sub_id}: {json.dumps(detail)[:400]}")
+            print(f"  -> empty code in submission {sub_id}; skipping")
             continue
 
         ext = get_ext(lang)
