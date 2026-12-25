@@ -1,7 +1,9 @@
 import json
 import os
 import re
+import subprocess
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import requests
 
@@ -10,6 +12,8 @@ COOKIE = os.environ.get("GFG_COOKIE", "").strip()
 
 if not COOKIE:
     raise SystemExit("ERROR: GFG_COOKIE environment variable is missing.")
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 HEADERS = {
     "User-Agent": (
@@ -54,10 +58,23 @@ EXT_MAP = {
     "sql": "sql",
 }
 
+TIMESTAMP_KEYS = (
+    "sub_time",
+    "submission_time",
+    "submitted_at",
+    "created_at",
+    "createdAt",
+    "timestamp",
+    "time",
+    "date",
+    "sub_date",
+    "updated_at",
+)
+
 session = requests.Session()
 session.headers.update(HEADERS)
 
-debug_printed = {"list": False, "detail": False}
+debug_printed = {"list": False, "detail": False, "time": False}
 
 
 def get_with_retry(url: str, headers: dict | None = None, max_retries: int = 6) -> requests.Response:
@@ -163,23 +180,110 @@ def extract_submissions(node) -> list[dict]:
     return []
 
 
-def find_first_str(obj, keys: tuple[str, ...]) -> str:
+def find_first_value(obj, keys: tuple[str, ...]):
     if isinstance(obj, dict):
         for k in keys:
             val = obj.get(k)
-            if isinstance(val, str) and val.strip():
+            if val is not None and str(val).strip():
                 return val
         for val in obj.values():
             if isinstance(val, (dict, list)):
-                found = find_first_str(val, keys)
-                if found:
+                found = find_first_value(val, keys)
+                if found is not None:
                     return found
     elif isinstance(obj, list):
         for item in obj:
-            found = find_first_str(item, keys)
+            found = find_first_value(item, keys)
+            if found is not None:
+                return found
+    return None
+
+
+def find_first_str(obj, keys: tuple[str, ...]) -> str:
+    val = find_first_value(obj, keys)
+    return val if isinstance(val, str) else ""
+
+
+def parse_timestamp(raw) -> str | None:
+    if raw is None:
+        return None
+
+    # Handle Unix epoch seconds / milliseconds
+    if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.strip().isdigit()):
+        num = float(raw)
+        if num > 1e12:
+            num /= 1000.0
+        if 1_200_000_000 <= num <= 2_500_000_000:
+            return datetime.fromtimestamp(num, tz=IST).isoformat(timespec="seconds")
+        return None
+
+    text = str(raw).strip()
+    if not text:
+        return None
+
+    # ISO-8601 (e.g. "2026-09-25T14:32:10Z" or "2026-09-25 14:32:10")
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST)
+        return dt.isoformat(timespec="seconds")
+    except ValueError:
+        pass
+
+    formats = (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%Y-%m-%d %I:%M:%S %p",
+        "%Y-%m-%d %I:%M %p",
+        "%d-%m-%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M:%S",
+        "%b %d, %Y %H:%M:%S",
+        "%b %d, %Y %I:%M %p",
+        "%Y-%m-%d",
+    )
+    for fmt in formats:
+        try:
+            dt = datetime.strptime(text, fmt).replace(tzinfo=IST)
+            return dt.isoformat(timespec="seconds")
+        except ValueError:
+            continue
+
+    # Regex fallback inside a longer string
+    m = re.search(r"(20\d{2}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2})?)", text)
+    if m:
+        return parse_timestamp(m.group(1))
+
+    return None
+
+
+def scan_for_date_string(obj) -> str | None:
+    if isinstance(obj, str):
+        if re.search(r"20\d{2}-\d{2}-\d{2}", obj):
+            return parse_timestamp(obj)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            found = scan_for_date_string(val)
             if found:
                 return found
-    return ""
+    elif isinstance(obj, list):
+        for item in obj:
+            found = scan_for_date_string(item)
+            if found:
+                return found
+    return None
+
+
+def extract_submission_date(best: dict, detail: dict) -> str | None:
+    for source in (best, detail):
+        raw = find_first_value(source, TIMESTAMP_KEYS)
+        parsed = parse_timestamp(raw)
+        if parsed:
+            return parsed
+    for source in (best, detail):
+        parsed = scan_for_date_string(source)
+        if parsed:
+            return parsed
+    return None
 
 
 def fetch_problem_submissions(slug: str, pid: str) -> list[dict]:
@@ -262,6 +366,22 @@ def already_synced(folder: Path) -> bool:
     return any(p.is_file() and p.name != "README.md" for p in folder.iterdir())
 
 
+def commit_problem(folder: Path, difficulty: str, name: str, commit_date: str | None) -> bool:
+    subprocess.run(["git", "add", str(folder)], check=True)
+    diff = subprocess.run(["git", "diff", "--cached", "--quiet"])
+    if diff.returncode == 0:
+        return False
+
+    env = os.environ.copy()
+    if commit_date:
+        env["GIT_AUTHOR_DATE"] = commit_date
+        env["GIT_COMMITTER_DATE"] = commit_date
+
+    msg = f"feat({difficulty.lower()}): add {name}"
+    subprocess.run(["git", "commit", "-m", msg], env=env, check=True)
+    return True
+
+
 def main() -> None:
     problems = fetch_solved_problems()
     print(f"Found {len(problems)} solved problems for handle '{HANDLE}'.")
@@ -309,6 +429,11 @@ def main() -> None:
             lang = find_first_str(detail, ("lang", "language", "language_name", "lang_name")) or find_first_str(
                 best, ("lang", "language", "language_name", "lang_name")
             )
+            commit_date = extract_submission_date(best, detail)
+
+            if not commit_date and not debug_printed["time"]:
+                debug_printed["time"] = True
+                print(f"  [debug] no date found; best keys={list(best.keys())}, detail keys={list(detail.keys())}")
 
             if not code.strip():
                 if not debug_printed["detail"]:
@@ -324,16 +449,21 @@ def main() -> None:
             code_file.write_text(code.rstrip() + "\n", encoding="utf-8")
 
             problem_url = f"https://www.geeksforgeeks.org/problems/{slug}/1" if slug else "https://www.geeksforgeeks.org/"
+            date_line = f"- **Submitted:** {commit_date}\n" if commit_date else ""
             readme_file = folder / "README.md"
             readme_file.write_text(
                 f"# {name}\n\n"
                 f"- **Difficulty:** {difficulty}\n"
                 f"- **Language:** {lang or ext}\n"
+                f"{date_line}"
                 f"- **Problem Link:** [{name}]({problem_url})\n",
                 encoding="utf-8",
             )
+
+            committed = commit_problem(folder, difficulty, name, commit_date)
             saved += 1
-            print(f"  -> saved {code_file}")
+            status = f"committed @ {commit_date or 'now'}" if committed else "no diff"
+            print(f"  -> saved {code_file} ({status})")
         except Exception as exc:
             print(f"  [error] failed on {slug or pid}: {exc}")
 
